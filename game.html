@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Coin Rush — one prompt, one game</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #0f172a; overflow: hidden; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<canvas id="game" width="1280" height="720"></canvas>
+<script>
+// Coin Rush — a tiny browser game built from one prompt:
+// "Build me a tiny browser game."
+// A runner dashes along the ground catching falling coins (+10) and
+// dodging falling spikes (-1 life, 3 lives). First to 100 wins.
+// Deterministic fixed-step simulation: ?t=<ms> renders the exact state
+// at that time, so the video's gameplay frames are real frames of this game.
+// Live, it plays with mouse or arrow keys.
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = 1280, H = 720, DT = 1 / 60, GROUND = 640;
+
+// Seeded PRNG (mulberry32) — the same coins fall in the same order, every run.
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rng = mulberry32(20261202);
+
+const state = {
+  time: 0,
+  score: 0,
+  lives: 3,
+  px: W / 2,          // player x (centre)
+  pvx: 0,             // player velocity
+  targetX: W / 2,     // where the player is running to
+  items: [],          // {x, y, vy, kind: 'coin'|'spike', r, spin}
+  particles: [],      // {x, y, vx, vy, color, life}
+  spawnIn: 0.5,
+  over: false,
+  won: false,
+  mouseX: null,
+  caught: 0,
+  dodged: 0,
+};
+
+function spawnItem() {
+  const spike = rng() < 0.3;
+  state.items.push({
+    x: 60 + rng() * (W - 120),
+    y: -30,
+    vy: 200 + rng() * 140,
+    kind: spike ? 'spike' : 'coin',
+    r: spike ? 20 : 18,
+    spin: rng() * Math.PI * 2,
+  });
+}
+
+function burst(x, y, color, n) {
+  for (let i = 0; i < n; i++) {
+    const a = rng() * Math.PI * 2, s = 60 + rng() * 180;
+    state.particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 60, color, life: 0.5 + rng() * 0.3 });
+  }
+}
+
+function step() {
+  if (state.over) return;
+  state.time += DT;
+
+  // Player runs toward the nearest falling coin (deterministic autopilot
+  // in ?t mode; live, the mouse / arrow keys set targetX instead).
+  if (state.mouseX === null) {
+    let best = null, bestY = Infinity;
+    for (const it of state.items) {
+      if (it.kind === 'coin' && it.y < GROUND && it.y > -10 && it.y < bestY) { best = it; bestY = it.y; }
+    }
+    if (best) state.targetX = best.x;
+  }
+  const dx = state.targetX - state.px;
+  state.pvx = Math.max(-520, Math.min(520, dx * 8));
+  state.px += state.pvx * DT;
+  state.px = Math.max(40, Math.min(W - 40, state.px));
+
+  state.spawnIn -= DT;
+  if (state.spawnIn <= 0) { spawnItem(); state.spawnIn = 0.45 + rng() * 0.35; }
+
+  for (const it of state.items) {
+    it.y += it.vy * DT;
+    it.spin += DT * 3;
+    // Caught by the player?
+    if (it.y > GROUND - 70 && it.y < GROUND - 10 && Math.abs(it.x - state.px) < 52) {
+      it.dead = true;
+      if (it.kind === 'coin') {
+        state.score += 10; state.caught++;
+        burst(it.x, it.y, '#facc15', 10);
+        if (state.score >= 100) { state.over = true; state.won = true; }
+      } else {
+        state.lives--; state.dodged++;
+        burst(it.x, it.y, '#ef4444', 12);
+        if (state.lives <= 0) { state.over = true; state.won = false; }
+      }
+    }
+    // Hit the ground uncaught: spikes vanish, coins bounce once then fade.
+    if (it.y > GROUND - 8 && !it.dead) {
+      it.dead = true;
+      if (it.kind === 'coin') burst(it.x, GROUND - 8, '#facc15', 4);
+    }
+  }
+  state.items = state.items.filter((it) => !it.dead);
+  for (const p of state.particles) { p.x += p.vx * DT; p.y += p.vy * DT; p.vy += 300 * DT; p.life -= DT; }
+  state.particles = state.particles.filter((p) => p.life > 0);
+}
+
+function drawCoin(x, y, r, spin) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(Math.abs(Math.cos(spin)) * 0.7 + 0.3, 1);
+  ctx.fillStyle = '#facc15';
+  ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#a16207'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(0, 0, r - 4, 0, Math.PI * 2); ctx.stroke();
+  ctx.fillStyle = '#a16207';
+  ctx.font = 'bold 20px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText('$', 0, 1);
+  ctx.restore();
+}
+
+function drawSpike(x, y, r, spin) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(Math.sin(spin) * 0.2);
+  ctx.fillStyle = '#ef4444';
+  ctx.beginPath();
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * Math.PI * 2;
+    const rr = i % 2 === 0 ? r + 10 : r - 4;
+    ctx[i === 0 ? 'moveTo' : 'lineTo'](Math.cos(a) * rr, Math.sin(a) * rr);
+  }
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#7f1d1d';
+  ctx.beginPath(); ctx.arc(0, 0, r - 8, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+function render() {
+  // Sky.
+  const sky = ctx.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, '#0f172a'); sky.addColorStop(0.75, '#1e3a5f'); sky.addColorStop(1, '#0f172a');
+  ctx.fillStyle = sky; ctx.fillRect(0, 0, W, H);
+  // Stars.
+  ctx.fillStyle = 'rgba(255,255,255,0.5)';
+  for (let i = 0; i < 40; i++) {
+    const sx = (i * 173) % W, sy = (i * 97) % 300;
+    ctx.fillRect(sx, sy, 2, 2);
+  }
+  // Ground.
+  ctx.fillStyle = '#14532d'; ctx.fillRect(0, GROUND, W, H - GROUND);
+  ctx.fillStyle = '#22c55e'; ctx.fillRect(0, GROUND, W, 6);
+
+  for (const it of state.items) {
+    if (it.kind === 'coin') drawCoin(it.x, it.y, it.r, it.spin);
+    else drawSpike(it.x, it.y, it.r, it.spin);
+  }
+  for (const p of state.particles) {
+    ctx.globalAlpha = Math.max(0, p.life * 2);
+    ctx.fillStyle = p.color;
+    ctx.fillRect(p.x - 3, p.y - 3, 6, 6);
+  }
+  ctx.globalAlpha = 1;
+
+  // Player: a little runner with a coin pouch. The bob is tied to
+  // state.time, so the ?t=<ms> frames show the run cycle mid-stride.
+  const bob = Math.sin(state.time * 10) * 3;
+  const px = state.px, py = GROUND - 34 + bob;
+  ctx.fillStyle = '#38bdf8';
+  ctx.beginPath(); ctx.arc(px, py - 14, 16, 0, Math.PI * 2); ctx.fill(); // head
+  ctx.fillStyle = '#0ea5e9';
+  ctx.fillRect(px - 14, py - 2, 28, 26); // body
+  ctx.fillStyle = '#facc15';
+  ctx.fillRect(px - 18, py + 22, 10, 10); // feet
+  ctx.fillRect(px + 8, py + 22, 10, 10);
+  ctx.fillStyle = '#facc15';
+  ctx.beginPath(); ctx.arc(px + 20, py - 6, 8, 0, Math.PI * 2); ctx.fill(); // pouch
+  ctx.fillStyle = '#0f172a';
+  ctx.beginPath(); ctx.arc(px - 5, py - 16, 2.5, 0, Math.PI * 2); ctx.fill(); // eye
+  ctx.beginPath(); ctx.arc(px + 5, py - 16, 2.5, 0, Math.PI * 2); ctx.fill();
+
+  // HUD.
+  ctx.fillStyle = 'rgba(15,23,42,0.75)';
+  ctx.fillRect(16, 16, 300, 86);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 30px sans-serif'; ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+  ctx.fillText('SCORE  ' + state.score, 32, 28);
+  ctx.font = 'bold 22px sans-serif';
+  ctx.fillStyle = '#f87171';
+  ctx.fillText('♥'.repeat(Math.max(0, state.lives)) + '♡'.repeat(Math.max(0, 3 - state.lives)), 32, 66);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 26px sans-serif'; ctx.textAlign = 'right';
+  ctx.fillText('COIN RUSH  ·  first to 100', W - 32, 28);
+  ctx.font = '20px sans-serif'; ctx.fillStyle = '#cbd5e1';
+  ctx.fillText('catch coins · dodge spikes', W - 32, 62);
+
+  if (state.over) {
+    ctx.fillStyle = 'rgba(15,23,42,0.8)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = state.won ? '#facc15' : '#f87171';
+    ctx.font = 'bold 72px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(state.won ? 'YOU WIN!' : 'GAME OVER', W / 2, H / 2 - 30);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '28px sans-serif';
+    ctx.fillText('Score ' + state.score + '  ·  ' + state.caught + ' coins caught', W / 2, H / 2 + 40);
+  }
+}
+
+// Deterministic mode: ?t=<ms> renders the exact state at that time.
+const params = new URLSearchParams(location.search);
+const tParam = params.get('t');
+if (tParam !== null) {
+  const target = Math.max(0, parseInt(tParam, 10) || 0) / 1000;
+  while (state.time < target) step();
+  render();
+} else {
+  // Live play.
+  canvas.addEventListener('mousemove', (e) => {
+    const r = canvas.getBoundingClientRect();
+    state.mouseX = (e.clientX - r.left) * (W / r.width);
+    state.targetX = state.mouseX;
+  });
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowLeft') state.targetX = Math.max(40, state.targetX - 60);
+    if (e.key === 'ArrowRight') state.targetX = Math.min(W - 40, state.targetX + 60);
+  });
+  (function loop() { step(); render(); requestAnimationFrame(loop); })();
+}
+</script>
+</body>
+</html>
